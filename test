@@ -1,0 +1,902 @@
+"""
+Acrobot -- Stage 1b: multi-hop swing-up gait (MuJoCo)
+=======================================================================
+Extends the original single-handoff test: instead of stopping the
+instant hand B catches peg 1, the arm now keeps going -- every catch
+re-arms the same energy-shaping law around the new anchor and aims
+the newly-freed hand at the NEXT peg along the rail. Hands A and B
+(link1's root, link2's tip) alternate being the anchor, exactly like
+monkey bars.
+
+    1. Starts at a genuine rest hang from ONE gripper (hold_A): both
+       links collinear, straight down, motionless. Found by letting
+       the sim settle under gravity with zero control torque
+       (see settle_to_rest_hang()) rather than guessed joint angles.
+    2. A brief bootstrap pulse from the elbow breaks the dead-hang
+       equilibrium once, at t=0 (see KICKSTART_* below) -- after any
+       later catch there's already residual velocity, so it's never
+       needed again.
+    3. The energy-shaping law pumps mechanical energy into the swing
+       every cycle. The instant the free hand swings within
+       CAPTURE_RADIUS of the next peg, it grabs: old grip releases,
+       the new grip activates, and the free/anchor roles of hand A
+       and hand B swap. The freed hand's target immediately becomes
+       the NEXT peg along the rail (anchor_peg_idx + 1), and the same
+       control law keeps running -- no stop, no re-initialization.
+    4. This repeats for TARGET_NUM_HOPS hops (or until it runs off
+       the end of the peg row, whichever comes first), then the arm
+       holds its final catch with elbow torque cut to zero.
+
+RAIL DESIGN: unchanged -- the rail is lined with discrete pegs spaced
+HOLD_SPACING apart (like monkey bars). Pegs are visual-only cylinders;
+gripping is handled by equality "connect" constraints pinning hand
+sites to mocap bodies that get repositioned to the next peg's
+coordinates as the gait advances.
+
+Same hardware-parameter section as simulation.py -- keep both files'
+HARDWARE PARAMETERS blocks in sync as you tune.
+
+GUI: the on-screen window now also draws a live telemetry overlay
+(top-left) showing hop count, phase, energy vs target, and BOTH
+joint angles and joint angular velocities (shoulder + elbow) -- not
+just the console printout.
+
+Install:
+    pip install mujoco
+
+Run:
+    python test_mujoco.py                  # interactive viewer
+    python test_mujoco.py --video out.mp4  # headless render
+                                           # (pip install mediapy)
+"""
+
+import argparse
+import csv
+import math
+import time
+import numpy as np
+import mujoco
+
+# ----------------------------------------------------------------------
+# 1. HARDWARE PARAMETERS -- keep in sync with simulation.py
+# ----------------------------------------------------------------------
+RAIL_LENGTH = 6.0          # meters, total length of the overhead bar
+RAIL_HEIGHT = 1.0          # meters, height of the rail above the ground
+
+# MEASURE THIS: half of your real arm segment length (hand -> hip).
+# Full arm (hand to hip) = ARM = 2 * LINK_LENGTH.
+# 25 cm per link gives a compact robot with generous torque margin.
+LINK_LENGTH = 0.125        # meters, HALF-length of each arm segment (arm = 2*LINK_LENGTH = 0.25 m)
+LINK_RADIUS = 0.015        # meters, visual/collision thickness of each arm
+
+# MEASURE THIS: weigh an assembled link (structure + servo + wiring).
+# Mass budget estimate: ~520 g total robot -> ~260 g per link.
+LINK_MASS = 0.25           # kg, mass of each arm
+
+# MEASURE/DECIDE: distance between pegs on the rail. Start conservative
+# at ~60% of the full arm length; increase once the gait is reliable.
+HOLD_SPACING = 0.15        # meters, distance between discrete pegs
+
+SHOULDER_DAMPING = 0.0075  # STEP 1: reduce shoulder damping gradually from 0.020 to 0.015 N*m*s/rad
+# The two slide joints on link1 are only a modelling trick that lets link1
+# float free when hand A is not gripping; they are not physical joints, so
+# they get NO damping (the old default of 0.05 silently bled energy).
+SLIDE_DAMPING = 0.0
+# Elbow servo friction. The old default (0.05 N*m*s/rad) dissipated ~1.8 W
+# at 6 rad/s, which ate most of what each pump put in.
+ELBOW_DAMPING = 0.003    # keep elbow damping unchanged for this first experiment
+
+# ST3215 stall torque: 30 kg*cm @ 12V = 30 * 0.0980665 = 2.94 N*m
+# (7.4V/19.5kg*cm variant: 19.5 * 0.0980665 = 1.91 N*m)
+# Used as the MuJoCo motor gear ratio so ctrl in [-1,1] maps to
+# [-2.94, +2.94] N*m, matching the physical actuator's output range.
+ELBOW_MAX_TORQUE_NM = 2.94   # N*m -- MuJoCo actuator gear
+
+# ----------------------------------------------------------------------
+# ENERGY-PUMPING CONTROLLER
+# ----------------------------------------------------------------------
+# Intentionally weak normalized motor command.  One pump must NOT be able
+# to throw the robot directly to the next peg.  Increase only after the
+# basic multi-pump behavior is working reliably.
+PUMP_TORQUE_NORM = 0.055
+
+# As the robot approaches the required energy, smoothly reduce the pump torque.
+ENERGY_TAPER_START = 0.20   # J: begin reducing torque when this much energy remains
+ENERGY_TAPER_END = 0.04     # J: minimum torque once this close to target
+
+# Extra total mechanical energy required for one hand-to-hand hop.
+# The controller reaches this through multiple pump windows.
+HOP_ENERGY_REQUIRED = 0.55   # J
+EXTRA_ENERGY_PER_PUMP = 0.06 # J; only used if the target is reached but geometry still needs more swing
+
+# --- energy-shaping swing-up controller gains ---
+# ENERGY_GAIN_ABOVE_INITIAL: how much extra energy the controller
+# pumps above the CURRENT hang/catch energy, re-applied fresh after
+# every catch (not just once at the start).
+ENERGY_GAIN_ABOVE_INITIAL = 0.35   # target energy = current energy at catch + this (Joules)
+ENERGY_FEEDBACK_GAIN = 1.0         # kE: normalized torque per joule of remaining energy gap (caps at PUMP_TORQUE_NORM)
+
+CAPTURE_RADIUS = 0.10              # meters -- effective "reach" of a hand/gripper
+
+# --- phase-gated pumping ---
+# The motor is enabled only from a shoulder-velocity reversal (turning point)
+# until the shoulder speed reaches its local maximum / bottom region.
+TURN_VELOCITY_DEADBAND = 0.05      # rad/s; ignore numerical chatter near zero
+MIN_PUMP_DURATION = 0.05           # s; minimum ON time before speed-peak detection
+MIN_PEAK_SHOULDER_SPEED = 0.5      # rad/s; must actually be moving before peak detection
+PEAK_SPEED_DROP = 0.15             # rad/s; absolute drop required after the local max
+PEAK_SPEED_FRACTION = 0.985        # current speed must fall below 98.5% of peak
+PEAK_CONFIRMATION_STEPS = 5        # consecutive samples confirming the speed has peaked
+ENERGY_CAPTURE_TOLERANCE = 0.02    # J; small tolerance for numerical/dynamic variation
+MAX_ENERGY_ERROR_FOR_CONTROL = 2.0 # J; prevent excessively large control commands
+ELBOW_VELOCITY_DEADBAND = 0.005
+
+# --- catch behaviour ---
+# Fraction of joint velocity that survives a peg catch (1.0 = perfectly
+# elastic, 0.0 = dead stop).  See _do_catch().
+CATCH_VELOCITY_RETENTION = 1.0
+# "absolute": each hop needs HOP_ENERGY_REQUIRED above the rest-hang energy.
+# "relative": each hop needs HOP_ENERGY_REQUIRED above the energy right after
+#             the catch (the "re-base the target after every catch" rule).
+HOP_TARGET_MODE = "absolute"
+
+# --- per-pump limits (what makes the energy build-up gradual) ---
+MIN_PUMP_TORQUE_NORM = 0.018       # only used as a small floor when energy feedback is enabled
+MIN_PUMPS_BEFORE_CATCH = 10        # require ten genuine pump windows before a catch
+IDLE_TURNS_BEFORE_RAISE = 2        # coasting swings (target met, no catch) before target is raised
+
+# The free hand must first leave its old peg before a capture is allowed.
+# This prevents an immediate false catch at t=0 because the initial geometry
+# places hand B exactly on the first target peg.
+MIN_FREE_HAND_DISTANCE_BEFORE_CAPTURE = CAPTURE_RADIUS * 1.25
+
+# --- multi-hop gait ---
+# How many hand-to-hand transfers to perform before holding the final
+# catch. Set to None to keep hopping until there's no next peg left
+# on the rail in the forward (+x) direction.
+TARGET_NUM_HOPS = 3
+
+# --- bootstrap kick ---
+# At a true, motionless hang, shoulder velocity is exactly zero, and
+# the energy law's sign(shoulder_velocity) term is then undefined.
+# A brief pulse from the elbow motor breaks that symmetry.
+KICKSTART_TORQUE = 0.05     # normalized ctrl effort (of [-1,1]) during the pulse
+KICKSTART_DURATION = 0.1    # seconds
+
+# --- telemetry ---
+PRINT_INTERVAL = 0.5              # seconds between console readout lines
+READINGS_CSV_PATH = "acrobot_multi_hop_readings.csv"
+
+# derived geometry (the "V" shape: two arms of length ARM meeting at
+# the hip, with hand endpoints HOLD_SPACING apart horizontally)
+ARM = 2 * LINK_LENGTH
+HALF_SPAN = HOLD_SPACING / 2
+HIP_DROP = math.sqrt(max(ARM**2 - HALF_SPAN**2, 1e-6))
+
+X0 = -RAIL_LENGTH / 2 + 0.5   # starting x position of hand A on the rail
+
+# ----------------------------------------------------------------------
+# DISCRETE PEGS
+# ----------------------------------------------------------------------
+# Generate peg positions along the rail, aligned to the hold grid so
+# that hold_A (at X0) and hold_B (at X0 + HOLD_SPACING) always land
+# exactly on a peg.
+_peg_xs = []
+_x = X0
+while _x >= -RAIL_LENGTH / 2 + HOLD_SPACING / 2:
+    _peg_xs.append(round(_x, 4))
+    _x -= HOLD_SPACING
+_x = X0 + HOLD_SPACING
+while _x <= RAIL_LENGTH / 2 - HOLD_SPACING / 2:
+    _peg_xs.append(round(_x, 4))
+    _x += HOLD_SPACING
+_peg_xs.sort()
+
+
+def _peg_index(x):
+    """Index of the peg at world-x position x (rounded to the build grid)."""
+    return _peg_xs.index(round(x, 4))
+
+
+START_PEG_IDX = _peg_index(X0)
+
+PEG_HALF_LEN = 0.025   # pegs are 5 cm long along Y (perpendicular to swing plane)
+PEG_RADIUS = 0.008     # 8 mm radius -- small dowel/bolt appearance
+
+_PEGS_XML = "\n".join(
+    f'    <geom name="peg_{i}" type="cylinder" '
+    f'fromto="{px:.4f} -{PEG_HALF_LEN} {RAIL_HEIGHT} '
+    f'{px:.4f} {PEG_HALF_LEN} {RAIL_HEIGHT}" '
+    f'size="{PEG_RADIUS}" rgba="0.7 0.25 0.15 1" '
+    f'contype="0" conaffinity="0"/>'
+    for i, px in enumerate(_peg_xs)
+)
+
+# Two grip constraints, grip_A (pins link1's root -- "hand A") and
+# grip_B (pins link2's tip -- "hand B"). Exactly one is active at a time.
+SINGLE_HANDOFF_XML = f"""
+<mujoco model="acrobot_multi_hop">
+  <compiler angle="radian" inertiafromgeom="true"/>
+  <option gravity="0 0 -9.81" integrator="RK4" timestep="0.002"/>
+
+  <default>
+    <joint damping="0.05" armature="0.01"/>
+    <geom size="{LINK_RADIUS}" rgba="0.2 0.6 0.9 1" density="0"/>
+  </default>
+
+  <worldbody>
+    <light diffuse=".6 .6 .6" pos="0 0 4" dir="0 0 -1"/>
+    <camera name="side" pos="{X0 + 0.3} -1.5 {RAIL_HEIGHT}" xyaxes="1 0 0 0 0 1"/>
+
+    <!-- the long fixed overhead bar (structural rail) -->
+    <geom type="cylinder" fromto="{-RAIL_LENGTH/2} 0 {RAIL_HEIGHT}  {RAIL_LENGTH/2} 0 {RAIL_HEIGHT}"
+          size="0.015" rgba="0.5 0.5 0.5 1" contype="0" conaffinity="0"/>
+
+    <!-- discrete pegs along the rail (visual only, no collision) -->
+{_PEGS_XML}
+
+    <!-- mocap markers: current anchor / current target grab points. -->
+    <body name="hold_A" mocap="true" pos="{X0} 0 {RAIL_HEIGHT}">
+      <geom name="hold_A_geom" type="sphere" size="0.03" rgba="0.1 0.9 0.2 1" contype="0" conaffinity="0"/>
+    </body>
+    <body name="hold_B" mocap="true" pos="{X0 + HOLD_SPACING} 0 {RAIL_HEIGHT}">
+      <geom name="hold_B_geom" type="sphere" size="0.03" rgba="0.9 0.6 0.1 1" contype="0" conaffinity="0"/>
+    </body>
+
+    <!-- link1: rooted at hand A's default position. -->
+    <body name="link1" pos="{X0} 0 {RAIL_HEIGHT}">
+      <joint name="l1_slide_x" type="slide" axis="1 0 0" damping="{SLIDE_DAMPING}"/>
+      <joint name="l1_slide_z" type="slide" axis="0 0 1" damping="{SLIDE_DAMPING}"/>
+      <joint name="l1_hinge" type="hinge" axis="0 1 0" pos="0 0 0" damping="{SHOULDER_DAMPING}"/>
+      <geom type="capsule" fromto="0 0 0  {HALF_SPAN} 0 {-HIP_DROP}" mass="{LINK_MASS}"/>
+      <site name="handA_site" pos="0 0 0" size="0.02"/>
+
+      <!-- link2: attached at the hip, ACTUATED elbow joint -->
+      <body name="link2" pos="{HALF_SPAN} 0 {-HIP_DROP}">
+        <joint name="elbow" type="hinge" axis="0 1 0" pos="0 0 0" damping="{ELBOW_DAMPING}"/>
+        <geom type="capsule" fromto="0 0 0  {HALF_SPAN} 0 {HIP_DROP}" mass="{LINK_MASS}" rgba="0.9 0.5 0.1 1"/>
+        <site name="handB_site" pos="{HALF_SPAN} 0 {HIP_DROP}" size="0.02"/>
+      </body>
+    </body>
+  </worldbody>
+
+  <equality>
+    <connect name="grip_A" body1="link1" anchor="0 0 0" body2="hold_A" active="true"/>
+    <connect name="grip_B" body1="link2" anchor="{HALF_SPAN} 0 {HIP_DROP}" body2="hold_B" active="false"/>
+  </equality>
+
+  <actuator>
+    <motor name="elbow_motor" joint="elbow" gear="{ELBOW_MAX_TORQUE_NM}" ctrllimited="true" ctrlrange="-1 1"/>
+  </actuator>
+</mujoco>
+"""
+
+
+def total_mechanical_energy(model, data):
+    """Potential + kinetic energy of the whole system."""
+    mujoco.mj_energyPos(model, data)
+    mujoco.mj_energyVel(model, data)
+    return float(data.energy[0] + data.energy[1])
+
+
+def settle_to_rest_hang(model, data, settle_seconds=1.0, damping_boost=8.0):
+    """Seed the arm at its true rest-hang equilibrium, then run a brief damped settle."""
+    delta0 = math.atan2(HALF_SPAN, HIP_DROP)
+    theta2_c = math.pi - 2 * delta0
+
+    data.qpos[:] = 0.0
+    data.qpos[2] = delta0
+    data.qpos[3] = theta2_c
+    data.qvel[:] = 0.0
+    data.ctrl[:] = 0.0
+
+    original_damping = model.dof_damping.copy()
+    model.dof_damping[:] = damping_boost
+    mujoco.mj_forward(model, data)
+    n_steps = int(settle_seconds / model.opt.timestep)
+    for _ in range(n_steps):
+        mujoco.mj_step(model, data)
+
+    data.qvel[:] = 0.0   # remove any residual creep from the settle
+    model.dof_damping[:] = original_damping
+    mujoco.mj_forward(model, data)
+
+
+# ----------------------------------------------------------------------
+# 2. CONTROLLER -- phase-gated, energy-based swing-up + multi-hop catch
+# ----------------------------------------------------------------------
+class MultiHopController:
+    """
+    Physical strategy used by the simulation:
+        KICK -> COAST -> TURNING POINT -> PUMP -> MAX SHOULDER SPEED
+             -> COAST -> TURNING POINT -> PUMP -> ...
+    """
+    def __init__(self, model, data):
+        self.model = model
+        self.data = data
+
+        self.anchor_hand = 'A'
+        self.anchor_peg_idx = START_PEG_IDX
+        self.target_peg_idx = START_PEG_IDX + 1
+        self.hop_count = 0
+        self.finished = False
+
+        self.site_id_A = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, "handA_site")
+        self.site_id_B = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, "handB_site")
+
+        body_A = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "hold_A")
+        body_B = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "hold_B")
+        self.mocap_id_A = model.body_mocapid[body_A]
+        self.mocap_id_B = model.body_mocapid[body_B]
+
+        self.eq_id_A = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_EQUALITY, "grip_A")
+        self.eq_id_B = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_EQUALITY, "grip_B")
+
+        self.geom_id_A = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "hold_A_geom")
+        self.geom_id_B = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "hold_B_geom")
+
+        mujoco.mj_forward(model, data)
+        self.initial_energy = total_mechanical_energy(model, data)
+        self.hop_start_energy = self.initial_energy
+        self.last_E = self.initial_energy
+
+        self.target_energy = self.hop_start_energy + HOP_ENERGY_REQUIRED
+
+        self._set_target_marker()
+        self._update_marker_colors()
+
+        # ---------------- state machine ----------------
+        self.phase = "KICK"
+        self.pump_active = False
+        self.pump_start_t = None
+        self.pump_direction = 0
+        self.peak_shoulder_speed = 0.0
+        self.peak_drop_counter = 0
+        self.last_motion_sign = 0
+        self.idle_turns = 0
+        self.pumps_this_hop = 0
+        self.free_hand_has_left_target = False
+
+        # Pump accounting.
+        self.pump_count = 0
+        self.pump_motor_work_J = 0.0
+        self.completed_pump_work_J = 0.0
+        self.energy_at_pump_start = self.initial_energy
+        self.energy_gain_last_pump = 0.0
+        self.total_pump_energy_added = 0.0
+        self.total_motor_work_J = 0.0
+
+        # Telemetry.
+        self.readings = []
+        self._next_print_t = 0.0
+        self.last_u = 0.0
+        self.last_pump_end_reason = "not started"
+        self.last_distance = self._free_hand_dist()
+
+    # ------------------------------------------------------------------
+    # Geometry / telemetry helpers
+    # ------------------------------------------------------------------
+    def _free_hand(self):
+        return 'B' if self.anchor_hand == 'A' else 'A'
+
+    def _pivot_velocity(self):
+        """Angular velocity (rad/s) of the link swinging about the anchor."""
+        if self.anchor_hand == 'A':
+            return float(self.data.qvel[2])
+        return float(self.data.qvel[2] + self.data.qvel[3])
+
+    def _pivot_angle(self):
+        """Absolute angle (rad) of the link swinging about the anchor."""
+        if self.anchor_hand == 'A':
+            return float(self.data.qpos[2])
+        return float(self.data.qpos[2] + self.data.qpos[3])
+
+    def _peg_world_pos(self, idx):
+        return np.array([_peg_xs[idx], 0.0, RAIL_HEIGHT])
+
+    def _set_target_marker(self):
+        free_hand = self._free_hand()
+        mocap_id = self.mocap_id_A if free_hand == 'A' else self.mocap_id_B
+        self.data.mocap_pos[mocap_id] = self._peg_world_pos(self.target_peg_idx)
+        mujoco.mj_forward(self.model, self.data)
+
+    def _update_marker_colors(self):
+        anchor_geom = self.geom_id_A if self.anchor_hand == 'A' else self.geom_id_B
+        free_geom = self.geom_id_B if self.anchor_hand == 'A' else self.geom_id_A
+        self.model.geom_rgba[anchor_geom] = [0.1, 0.9, 0.2, 1.0]
+        self.model.geom_rgba[free_geom] = [0.9, 0.6, 0.1, 1.0]
+
+    def _free_hand_dist(self):
+        free_hand = self._free_hand()
+        site_id = self.site_id_A if free_hand == 'A' else self.site_id_B
+        mocap_id = self.mocap_id_A if free_hand == 'A' else self.mocap_id_B
+        return float(np.linalg.norm(
+            self.data.site_xpos[site_id] - self.data.mocap_pos[mocap_id]
+        ))
+
+    # ------------------------------------------------------------------
+    # Pump state machine
+    # ------------------------------------------------------------------
+    def _start_pump(self, t, direction, E):
+        if self.finished or self.pump_active:
+            return
+
+        direction = int(np.sign(direction))
+        if direction == 0:
+            return
+
+        self.pump_active = True
+        self.phase = "PUMP"
+        self.pump_start_t = t
+        self.pump_direction = direction
+        self.peak_shoulder_speed = abs(self._pivot_velocity())
+        self.peak_drop_counter = 0
+        self.pump_motor_work_J = 0.0
+        self.energy_at_pump_start = E
+        self.pump_count += 1
+        self.pumps_this_hop += 1
+
+        print(
+            f"[t={t:6.3f}s] PUMP #{self.pump_count} START | "
+            f"E={E:.3f} J | hop target={self.target_energy:.3f} J"
+        )
+
+    def _stop_pump(self, t, reason, E):
+        if not self.pump_active:
+            return
+
+        self.pump_active = False
+        self.phase = "COAST"
+        self.last_pump_end_reason = reason
+        self.completed_pump_work_J = self.pump_motor_work_J
+        self.energy_gain_last_pump = E - self.energy_at_pump_start
+        self.total_pump_energy_added += max(self.energy_gain_last_pump, 0.0)
+
+        print(
+            f"[t={t:6.3f}s] PUMP #{self.pump_count} STOP | {reason} | "
+            f"E={E:.3f} J | gain={self.energy_gain_last_pump:+.3f} J | "
+            f"motor work={self.completed_pump_work_J:+.3f} J"
+        )
+
+        self.pump_start_t = None
+        self.pump_direction = 0
+        self.peak_drop_counter = 0
+
+    def _detect_turning_point(self, dq_shoulder):
+        current_sign = 0
+        if abs(dq_shoulder) >= TURN_VELOCITY_DEADBAND:
+            current_sign = int(np.sign(dq_shoulder))
+
+        reversed_now = (
+            current_sign != 0
+            and self.last_motion_sign != 0
+            and current_sign != self.last_motion_sign
+        )
+
+        if current_sign != 0:
+            self.last_motion_sign = current_sign
+
+        return reversed_now, current_sign
+
+    def _update_pump_window(self, t, E, dq_shoulder):
+        if not self.pump_active:
+            return
+
+        speed = abs(dq_shoulder)
+
+        if speed > self.peak_shoulder_speed:
+            self.peak_shoulder_speed = speed
+            self.peak_drop_counter = 0
+            return
+
+        if (self.peak_shoulder_speed >= MIN_PEAK_SHOULDER_SPEED
+                and speed < self.peak_shoulder_speed):
+            self.peak_drop_counter += 1
+        else:
+            self.peak_drop_counter = 0
+
+        if self.peak_drop_counter >= PEAK_CONFIRMATION_STEPS:
+            self._stop_pump(t, "maximum shoulder velocity / bottom", E)
+            return
+
+        if abs(dq_shoulder) >= TURN_VELOCITY_DEADBAND:
+            sign_now = int(np.sign(dq_shoulder))
+            if sign_now != self.pump_direction:
+                self._stop_pump(t, "shoulder reversed", E)
+
+    def _pump_torque(self, E):
+        qdot_elbow = self.data.qvel[3]
+        if abs(qdot_elbow) < ELBOW_VELOCITY_DEADBAND:
+            return 0.0
+
+        gap = max(0.0, self.target_energy - E)
+
+        if gap >= ENERGY_TAPER_START:
+            magnitude = PUMP_TORQUE_NORM
+        elif gap <= ENERGY_TAPER_END:
+            magnitude = MIN_PUMP_TORQUE_NORM
+        else:
+            fraction = (gap - ENERGY_TAPER_END) / (ENERGY_TAPER_START - ENERGY_TAPER_END)
+            magnitude = MIN_PUMP_TORQUE_NORM + fraction * (PUMP_TORQUE_NORM - MIN_PUMP_TORQUE_NORM)
+
+        return float(magnitude * np.sign(qdot_elbow))
+
+    def elbow_swingup_torque(self, t):
+        E = total_mechanical_energy(self.model, self.data)
+        dq_shoulder = self._pivot_velocity()
+
+        if t < KICKSTART_DURATION:
+            self.phase = "KICK"
+            return float(KICKSTART_TORQUE), E
+
+        if self.phase == "KICK":
+            self.phase = "COAST"
+
+        if self._free_hand_dist() > MIN_FREE_HAND_DISTANCE_BEFORE_CAPTURE:
+            self.free_hand_has_left_target = True
+
+        reversed_now, current_sign = self._detect_turning_point(dq_shoulder)
+
+        if reversed_now and not self.pump_active:
+            if self._free_hand_dist() > CAPTURE_RADIUS:
+                self.idle_turns = 0
+                self._start_pump(t, current_sign, E)
+            else:
+                self.phase = "COAST"
+
+        self._update_pump_window(t, E, dq_shoulder)
+
+        if not self.pump_active:
+            return 0.0, E
+
+        u = self._pump_torque(E)
+        return float(np.clip(u, -1.0, 1.0)), E
+
+    # ------------------------------------------------------------------
+    # Catch / handoff
+    # ------------------------------------------------------------------
+    def _do_catch(self, E, t):
+        new_anchor_hand = self._free_hand()
+        eq_activate = self.eq_id_B if new_anchor_hand == 'B' else self.eq_id_A
+        eq_deactivate = self.eq_id_A if new_anchor_hand == 'B' else self.eq_id_B
+
+        self.data.eq_active[eq_deactivate] = 0
+        self.data.eq_active[eq_activate] = 1
+
+        self.data.qvel[:] *= CATCH_VELOCITY_RETENTION
+        mujoco.mj_forward(self.model, self.data)
+
+        self.hop_count += 1
+        self.pumps_this_hop = 0
+        caught_peg_idx = self.target_peg_idx
+
+        print("=" * 70)
+        print(
+            f"*** HOP {self.hop_count}: HAND {new_anchor_hand} GRABBED "
+            f"PEG #{caught_peg_idx} (x={_peg_xs[caught_peg_idx]:+.3f} m) ***"
+        )
+        print(f"    mechanical energy at catch: {E:.3f} J")
+        print(f"    pumps used for this hop: {self.pumps_this_hop}")
+
+        if self.pump_active:
+            self._stop_pump(t, "peg catch", E)
+
+        self.anchor_hand = new_anchor_hand
+        self.anchor_peg_idx = caught_peg_idx
+
+        next_idx = self.anchor_peg_idx + 1
+        reached_hop_limit = (
+            TARGET_NUM_HOPS is not None and self.hop_count >= TARGET_NUM_HOPS
+        )
+        ran_off_rail = next_idx >= len(_peg_xs)
+
+        if reached_hop_limit or ran_off_rail:
+            self.finished = True
+            self.phase = "HOLD"
+            self.data.ctrl[0] = 0.0
+            reason = "TARGET_NUM_HOPS" if reached_hop_limit else "end of rail"
+            print(f"Gait complete ({reason}). Motor OFF.")
+        else:
+            self.target_peg_idx = next_idx
+            self._set_target_marker()
+            self._update_marker_colors()
+
+            E_after_grip = total_mechanical_energy(self.model, self.data)
+            self.hop_start_energy = E_after_grip
+
+            if HOP_TARGET_MODE == "relative":
+                self.target_energy = E_after_grip + HOP_ENERGY_REQUIRED
+            else:
+                self.target_energy = self.initial_energy + HOP_ENERGY_REQUIRED
+
+            self.idle_turns = 0
+            self.free_hand_has_left_target = False
+            self.phase = "COAST"
+
+            print(
+                f"    New anchor: hand {self.anchor_hand}; "
+                f"next target peg #{self.target_peg_idx} "
+                f"(x={_peg_xs[self.target_peg_idx]:+.3f} m)"
+            )
+            print(
+                f"    New hop energy target: {self.target_energy:.3f} J "
+                f"(mode={HOP_TARGET_MODE}, +{HOP_ENERGY_REQUIRED:.3f} J; "
+                f"energy now {E_after_grip:.3f}, hang {self.initial_energy:.3f})"
+            )
+        print("=" * 70)
+
+    # ------------------------------------------------------------------
+    # Logging
+    # ------------------------------------------------------------------
+    def _record_and_print_reading(self, t, u):
+        E = self.last_E
+        shoulder_deg = math.degrees(self.data.qpos[2])
+        shoulder_dps = math.degrees(self.data.qvel[2])
+        elbow_deg = math.degrees(self.data.qpos[3])
+        elbow_dps = math.degrees(self.data.qvel[3])
+        torque_nm = u * ELBOW_MAX_TORQUE_NM
+        dist = 0.0 if self.finished else self._free_hand_dist()
+
+        self.readings.append((
+            round(t, 4),
+            self.hop_count,
+            self.finished,
+            self.anchor_hand,
+            self.phase,
+            self.pump_count,
+            round(E, 5),
+            round(self.target_energy, 5),
+            round(self.energy_gain_last_pump, 5),
+            round(self.total_pump_energy_added, 5),
+            round(shoulder_deg, 3),
+            round(shoulder_dps, 3),
+            round(elbow_deg, 3),
+            round(elbow_dps, 3),
+            round(u, 4),
+            round(torque_nm, 4),
+            round(dist, 5),
+            round(self.completed_pump_work_J, 5),
+        ))
+
+        if t >= self._next_print_t:
+            print(
+                f"[t={t:6.2f}s] {self.phase:6s} | "
+                f"hop={self.hop_count} | pumps={self.pumps_this_hop}/{MIN_PUMPS_BEFORE_CATCH} | "
+                f"E={E:6.3f}/{self.target_energy:6.3f} J | "
+                f"last ΔE={self.energy_gain_last_pump:+.3f} J | "
+                f"shoulder={shoulder_deg:+7.1f}° "
+                f"({shoulder_dps:+7.1f}°/s) | "
+                f"elbow={elbow_deg:+7.1f}° "
+                f"({elbow_dps:+7.1f}°/s) | "
+                f"u={u:+.2f} | τ={torque_nm:+.2f} Nm | "
+                f"dist={dist:.3f} m"
+            )
+            self._next_print_t += PRINT_INTERVAL
+
+    def save_readings_csv(self, path=READINGS_CSV_PATH):
+        if not self.readings:
+            return
+        with open(path, "w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow([
+                "t_s", "hop_count", "finished", "anchor_hand", "phase",
+                "pump_count", "energy_J", "target_energy_J",
+                "last_pump_energy_gain_J", "total_pump_energy_added_J",
+                "shoulder_deg", "shoulder_deg_s", "elbow_deg", "elbow_deg_s",
+                "ctrl_norm", "elbow_torque_Nm", "free_hand_dist_m",
+                "completed_pump_work_J",
+            ])
+            writer.writerows(self.readings)
+        print(f"Saved {len(self.readings)} readings to {path}")
+
+    # ------------------------------------------------------------------
+    # One simulation-control step
+    # ------------------------------------------------------------------
+    def step(self, t):
+        if self.finished:
+            self.data.ctrl[0] = 0.0
+            self.last_u = 0.0
+            self.last_E = total_mechanical_energy(self.model, self.data)
+            self._record_and_print_reading(t, 0.0)
+            return
+
+        u, E = self.elbow_swingup_torque(t)
+
+        if self.pump_active:
+            tau = u * ELBOW_MAX_TORQUE_NM
+            qdot_elbow = self.data.qvel[3]
+            work = tau * qdot_elbow * self.model.opt.timestep
+            self.pump_motor_work_J += work
+            self.total_motor_work_J += work
+
+        self.data.ctrl[0] = u
+        self.last_u = u
+        self.last_E = E
+
+        dist = self._free_hand_dist()
+        enough_energy = E >= self.target_energy - ENERGY_CAPTURE_TOLERANCE
+        close_enough = dist <= CAPTURE_RADIUS
+
+        if (
+            self.free_hand_has_left_target
+            and self.pumps_this_hop >= MIN_PUMPS_BEFORE_CATCH
+            and enough_energy
+            and close_enough
+        ):
+            self._do_catch(E, t)
+            if self.finished:
+                u = 0.0
+                self.data.ctrl[0] = 0.0
+                self.last_u = 0.0
+
+        self.last_distance = dist
+        self._record_and_print_reading(t, u)
+
+
+def _build_overlay_text(controller, t):
+    """Live telemetry for the GUI."""
+    d = controller.data
+    E = controller.last_E
+    gap = max(controller.target_energy - E, 0.0)
+    dist = 0.0 if controller.finished else controller._free_hand_dist()
+    torque_nm = controller.last_u * ELBOW_MAX_TORQUE_NM
+    phase = {"PUMP": "PUMPING", "COAST": "COASTING", "KICK": "KICK",
+             "HOLD": "HOLDING"}.get(controller.phase, controller.phase)
+
+    rows = [
+        ("ACROBOT ENERGY PUMPING", ""),
+        ("Time", f"{t:6.2f} s"),
+        ("Phase", phase),
+        ("Hop", f"{controller.hop_count} / {TARGET_NUM_HOPS}"),
+        ("Anchor hand", controller.anchor_hand),
+        ("Pump cycle", f"{controller.pump_count}"),
+        ("", ""),
+        ("Energy", f"{E:7.3f} J"),
+        ("Target energy", f"{controller.target_energy:7.3f} J"),
+        ("Energy gap", f"{gap:7.3f} J"),
+        ("Last pump dE", f"{controller.energy_gain_last_pump:+7.3f} J"),
+        ("Total pump work", f"{controller.total_motor_work_J:7.3f} J"),
+        ("", ""),
+        ("Shoulder angle", f"{math.degrees(d.qpos[2]):8.1f} deg"),
+        ("Shoulder vel", f"{d.qvel[2]:8.2f} rad/s"),
+        ("Elbow angle", f"{math.degrees(d.qpos[3]):8.1f} deg"),
+        ("Elbow vel", f"{d.qvel[3]:8.2f} rad/s"),
+        ("", ""),
+        ("Motor torque", f"{torque_nm:+6.2f} Nm"),
+        ("Free-hand dist", f"{dist:7.3f} m"),
+    ]
+    labels = "\n".join(r[0] for r in rows)
+    values = "\n".join(r[1] for r in rows)
+    return labels, values
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--video", type=str, default=None,
+                        help="Render offscreen and save an mp4 to this path.")
+    parser.add_argument("--seconds", type=float, default=25.0,
+                        help="Simulated duration for --video mode (should cover all hops + settle).")
+    args = parser.parse_args()
+
+    print("=" * 64)
+    print("Stage 1b: multi-hop swing-up gait (discrete pegs)")
+    print(f"  Arm length (hand -> hip), each link: {ARM:.3f} m")
+    print(f"  Link mass (each):                    {LINK_MASS:.3f} kg")
+    print(f"  Elbow max torque (ST3215):            {ELBOW_MAX_TORQUE_NM:.2f} N*m")
+    print(f"  Shoulder damping:                      {SHOULDER_DAMPING:.4f} N*m*s/rad")
+    print(f"  Elbow damping:                         {ELBOW_DAMPING:.4f} N*m*s/rad")
+    print(f"  Hold/peg spacing:                     {HOLD_SPACING:.3f} m")
+    print(f"  Number of pegs on rail:               {len(_peg_xs)}")
+    print(f"  Capture radius:                       {CAPTURE_RADIUS:.3f} m")
+    print(f"  Target number of hops:                {TARGET_NUM_HOPS}")
+    print(f"  Readings will be saved to:             {READINGS_CSV_PATH}")
+    print("=" * 64)
+
+    model = mujoco.MjModel.from_xml_string(SINGLE_HANDOFF_XML)
+    data = mujoco.MjData(model)
+
+    settle_to_rest_hang(model, data)
+
+    controller = MultiHopController(model, data)
+    print(f"Initial energy (at rest hang): {controller.initial_energy:.2f} J, "
+          f"hop target energy: {controller.target_energy:.2f} J "
+          f"(+{HOP_ENERGY_REQUIRED:.2f} J)")
+
+    if args.video:
+        import mediapy as media  # pip install mediapy
+        renderer = mujoco.Renderer(model, height=480, width=640)
+        frames = []
+        fps = 30
+        n_steps = int(args.seconds * fps)
+        steps_per_frame = max(1, int((1.0 / fps) / model.opt.timestep))
+
+        t = 0.0
+        for _ in range(n_steps):
+            for _ in range(steps_per_frame):
+                controller.step(t)
+                mujoco.mj_step(model, data)
+                t += model.opt.timestep
+            renderer.update_scene(data, camera="side")
+            frames.append(renderer.render())
+
+        media.write_video(args.video, frames, fps=fps)
+        print(f"Saved video to {args.video}")
+        controller.save_readings_csv()
+
+    else:
+        import glfw
+
+        if not glfw.init():
+            raise RuntimeError("GLFW failed to initialize.")
+
+        window = glfw.create_window(
+            1200, 700, "Acrobot - Stage 1b: Multi-Hop Gait (Discrete Pegs)", None, None
+        )
+        if not window:
+            glfw.terminate()
+            raise RuntimeError("Could not create GLFW window.")
+
+        glfw.make_context_current(window)
+        glfw.swap_interval(1)
+
+        context = mujoco.MjrContext(model, mujoco.mjtFontScale.mjFONTSCALE_150)
+        scene = mujoco.MjvScene(model, maxgeom=10000)
+        camera = mujoco.MjvCamera()
+        option = mujoco.MjvOption()
+
+        mujoco.mjv_defaultFreeCamera(model, camera)
+        camera.type = mujoco.mjtCamera.mjCAMERA_FREE
+        camera.azimuth = 90
+        camera.elevation = -12
+        camera.distance = 3.0       # a bit wider so several pegs of travel stay in frame
+        camera.lookat[:] = [X0 + 0.3, 0.0, RAIL_HEIGHT - 0.15]
+
+        mujoco.mj_forward(model, data)
+
+        t = 0.0
+
+        try:
+            while not glfw.window_should_close(window):
+                step_start = time.time()
+
+                controller.step(t)
+                mujoco.mj_step(model, data)
+                t += model.opt.timestep
+
+                width, height = glfw.get_framebuffer_size(window)
+                viewport = mujoco.MjrRect(0, 0, width, height)
+
+                mujoco.mjv_updateScene(
+                    model, data, option, None, camera,
+                    mujoco.mjtCatBit.mjCAT_ALL, scene,
+                )
+
+                mujoco.mjr_rectangle(viewport, 0.05, 0.05, 0.07, 1.0)
+                mujoco.mjr_render(viewport, scene, context)
+
+                labels, values = _build_overlay_text(controller, t)
+                mujoco.mjr_overlay(
+                    mujoco.mjtFontScale.mjFONTSCALE_150,
+                    mujoco.mjtGridPos.mjGRID_TOPLEFT,
+                    viewport,
+                    labels,
+                    values,
+                    context,
+                )
+
+                glfw.swap_buffers(window)
+                glfw.poll_events()
+
+                elapsed = time.time() - step_start
+                remaining = model.opt.timestep - elapsed
+                if remaining > 0:
+                    time.sleep(remaining)
+
+        finally:
+            glfw.destroy_window(window)
+            glfw.terminate()
+            controller.save_readings_csv()
+
+
+if __name__ == "__main__":
+    main()
